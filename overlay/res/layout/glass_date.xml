@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<com.glasshome.widget.GlassView xmlns:android="http://schemas.android.com/apk/res/android" android:id="@android:id/background" android:layout_width="match_parent" android:layout_height="match_parent">
+    <TextClock android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_gravity="center" android:textColor="#FFFFFF" android:shadowColor="#66000000" android:shadowRadius="4" android:format12Hour="EEEE, d MMM" android:format24Hour="EEEE, d MMM" android:textSize="22sp" />
+</com.glasshome.widget.GlassView>

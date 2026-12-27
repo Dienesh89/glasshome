@@ -1,6 +1,6 @@
-"""Patches the binary manifest/xml directly, so resources are never recompiled."""
-import struct, pathlib, re
-OLD, NEW = "com.motorola.launcher3", "com.glassmoto.launcher"
+"""Patches the APK directly: nothing is decompiled or recompiled."""
+import struct, zipfile, zlib, hashlib
+OLD, NEW = "com.motorola.launcher3", "com.motorola.launcherg"
 
 def parse(b):
     n, styles, flags, start, _ = struct.unpack_from("<IIIII", b, 16)
@@ -54,38 +54,85 @@ def elements(b, S):
 def rename(s):
     return s.replace(OLD, NEW, 1) if OLD in s else NEW + "." + s
 
-root = pathlib.Path("work")
-mf = root / "AndroidManifest.xml"
-b = mf.read_bytes()
-S, utf8, flags, psize = parse(b)
-mapping = {}
-auth_index = []
-for tag, a in elements(b, S):
-    if tag == "permission": mapping[S[a["name"]]] = rename(S[a["name"]])
-    if "authorities" in a: auth_index.append(a["authorities"])
-    if tag in ("application", "activity", "service", "receiver", "provider", "activity-alias"):
-        for key in ("name", "targetActivity"):
-            if key in a and (S[a[key]].startswith(".") or "." not in S[a[key]]):
-                print("WARNING relative class name:", S[a[key]])
-auths = {}
-for i in auth_index:
-    for x in S[i].split(";"): auths[x] = rename(x)
-    mapping[S[i]] = ";".join(auths[x] for x in S[i].split(";"))
-mapping.update(auths)
-mapping[OLD] = NEW
-mf.write_bytes(build(b, [mapping.get(s, s) for s in S], utf8, flags, psize))
 
-# Same authorities in binary xml resources and in code
-for f in root.glob("res/**/*.xml"):
-    x = f.read_bytes()
-    if x[:4] != b"\x03\x00\x08\x00": continue
-    try: T, u, fl, ps = parse(x)
-    except AssertionError: continue
-    R = [auths.get(s, s) for s in T]
-    if R != T: f.write_bytes(build(x, R, u, fl, ps))
-for f in root.glob("smali*/**/*.smali"):
-    s = f.read_text(errors="ignore"); t = s
-    for a, n in auths.items():
-        t = t.replace(f'"{a}"', f'"{n}"').replace(f"content://{a}", f"content://{n}")
-    if t != s: f.write_text(t)
-print("renamed:", len(mapping), "authorities:", auths)
+src = zipfile.ZipFile("moto.apk")
+b = src.read("AndroidManifest.xml")
+S, utf8, flags, psize = parse(b)
+perms, auths, joined = {}, {}, {}
+for tag, a in elements(b, S):
+    if tag == "permission": perms[S[a["name"]]] = rename(S[a["name"]])
+    if "authorities" in a:
+        old = S[a["authorities"]]
+        for x in old.split(";"): auths[x] = rename(x)
+        joined[old] = ";".join(rename(x) for x in old.split(";"))
+
+wanted = {n: n for n in [*perms, *auths, OLD] if n.startswith(OLD)}
+
+def table(data):
+    count, off = struct.unpack_from("<II", data, 0x38)
+    pos, strs = [], []
+    for i in range(count):
+        p = struct.unpack_from("<I", data, off + 4*i)[0]
+        while data[p] & 128: p += 1
+        p += 1
+        pos.append(p); strs.append(bytes(data[p:data.index(0, p)]))
+    return pos, strs
+
+dexes = {n: bytearray(src.read(n)) for n in src.namelist() if n.startswith("classes") and n.endswith(".dex")}
+tables = {n: table(d) for n, d in dexes.items()}
+used = {x for _, t in tables.values() for x in t}
+
+def variants(old):
+    for i in range(len(old) - 1, 3, -1):
+        if old[i] == ".": continue
+        for c in "abcdefghijklmnopqrstuvwxyz0123456789_":
+            if c == old[i] or (old[i-1] == "." and not c.isalpha()): continue
+            yield old[:i] + c + old[i+1:]
+
+for old in sorted(wanted, key=len):
+    spots = []
+    for form in (old.encode(), b"content://" + old.encode()):
+        for n, (pos, strs) in tables.items():
+            if form in strs: spots.append((n, strs.index(form), form))
+    def fits(new):
+        for n, i, form in spots:
+            strs = tables[n][1]
+            val = form.replace(old.encode(), new.encode())
+            if val in used or (i and not strs[i-1] < val) or (i+1 < len(strs) and not val < strs[i+1]): return False
+        return new not in wanted.values()
+    base = wanted.get(OLD, OLD)
+    preferred = [base + old[len(OLD):]] if old != OLD and base != OLD else []
+    new = next(v for v in [*preferred, *variants(old)] if v != old and fits(v))
+    wanted[old] = new
+    for n, i, form in spots:
+        pos, strs = tables[n]
+        val = form.replace(old.encode(), new.encode())
+        dexes[n][pos[i]:pos[i] + len(form)] = val
+        strs[i] = val; used.add(val)
+
+for n, d in dexes.items():
+    if d != src.read(n):
+        d[12:32] = hashlib.sha1(d[32:]).digest()
+        struct.pack_into("<I", d, 8, zlib.adler32(d[12:]))
+
+names = {**wanted}
+for old, val in joined.items():
+    names[old] = ";".join(wanted.get(x, rename(x)) for x in old.split(";"))
+auths = {k: wanted.get(k, v) for k, v in auths.items()}
+manifest = build(b, [names.get(x, x) for x in S], utf8, flags, psize)
+print("new package:", names[OLD])
+for k, v in wanted.items(): print(" ", k, "->", v)
+
+with zipfile.ZipFile("unsigned.apk", "w") as out:
+    for info in src.infolist():
+        name = info.filename
+        if name.startswith("META-INF/") and name.endswith((".SF", ".RSA", ".DSA", ".EC", "MANIFEST.MF")): continue
+        data = src.read(name)
+        if name == "AndroidManifest.xml": data = manifest
+        elif name in dexes: data = bytes(dexes[name])
+        elif name.startswith("res/") and data[:4] == b"\x03\x00\x08\x00":
+            T, u, fl, ps = parse(data) if struct.unpack_from("<I", data, 20)[0] == 0 else ([], 0, 0, 0)
+            R = [auths.get(s, s) for s in T]
+            if R != T: data = build(data, R, u, fl, ps)
+        out.writestr(info, data)
+print("unsigned.apk ready")

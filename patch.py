@@ -110,6 +110,47 @@ for old in sorted(wanted, key=len):
         dexes[n][pos[i]:pos[i] + len(form)] = val
         strs[i] = val; used.add(val)
 
+LABEL = "Glass Moto"
+# Methods that call system-only APIs: (class, method). Each becomes "return-void".
+STUBS = [("Lcom/android/launcher3/compat/ApplicationInfoCompat;", "setEnableOnBackInvokedCallback")]
+
+def uleb(d, o):
+    r = s = 0
+    while True:
+        c = d[o]; o += 1; r |= (c & 127) << s; s += 7
+        if c < 128: return r, o
+
+def stub(d, strs, cls, name):
+    tn, to, _, _, _, _, mn, mo, cn, co = struct.unpack_from("<10I", d, 0x40)
+    typ = lambda i: strs[struct.unpack_from("<I", d, to + 4*i)[0]]
+    hits = 0
+    for i in range(cn):
+        c, data = struct.unpack_from("<I", d, co + 32*i)[0], struct.unpack_from("<I", d, co + 32*i + 24)[0]
+        if not data or typ(c) != cls.encode(): continue
+        o, n = data, []
+        for _ in range(4):
+            v, o = uleb(d, o); n.append(v)
+        for _ in range(2 * (n[0] + n[1])): _, o = uleb(d, o)
+        for count in n[2:]:
+            m = 0
+            for _ in range(count):
+                diff, o = uleb(d, o); m += diff
+                _, o = uleb(d, o); code, o = uleb(d, o)
+                _, proto, nm = struct.unpack_from("<HHI", d, mo + 8*m)
+                if code and strs[nm] == name.encode():
+                    ret = struct.unpack_from("<I", d, struct.unpack_from("<I", d, 0x4c)[0] + 12*proto + 4)[0]
+                    assert typ(ret) == b"V", "only void methods can be stubbed"
+                    size = struct.unpack_from("<I", d, code + 12)[0]
+                    d[code+16 : code+16+2*size] = b"\x0e\x00" + b"\x00\x00" * (size - 1)
+                    hits += 1
+    return hits
+
+found = {s: 0 for s in STUBS}
+for n, d in dexes.items():
+    for key in STUBS: found[key] += stub(d, tables[n][1], *key)
+assert all(found.values()), found
+print("stubbed:", found)
+
 for n, d in dexes.items():
     if d != src.read(n):
         d[12:32] = hashlib.sha1(d[32:]).digest()
@@ -119,7 +160,27 @@ names = {**wanted}
 for old, val in joined.items():
     names[old] = ";".join(wanted.get(x, rename(x)) for x in old.split(";"))
 auths = {k: wanted.get(k, v) for k, v in auths.items()}
-manifest = build(b, [names.get(x, x) for x in S], utf8, flags, psize)
+def relabel(m):
+    T, u, fl, ps = parse(m)
+    o, app, spots = 8, None, []
+    while o < len(m):
+        t, _, size = struct.unpack_from("<HHI", m, o)
+        if t == 0x102 and T[struct.unpack_from("<I", m, o+20)[0]] in ("application", "activity", "activity-alias"):
+            for i in range(struct.unpack_from("<H", m, o+28)[0]):
+                p = o + 36 + 20*i
+                if T[struct.unpack_from("<I", m, p+4)[0]] == "label":
+                    val = struct.unpack_from("<I", m, p+16)[0]
+                    if T[struct.unpack_from("<I", m, o+20)[0]] == "application": app = val
+                    spots.append((p, val))
+        o += size
+    out = bytearray(m)
+    for p, val in spots:
+        if val == app:
+            struct.pack_into("<I", out, p+8, len(T))
+            struct.pack_into("<HBBI", out, p+12, 8, 0, 3, len(T))
+    return build(bytes(out), T + [LABEL], u, fl, ps)
+
+manifest = relabel(build(b, [names.get(x, x) for x in S], utf8, flags, psize))
 print("new package:", names[OLD])
 for k, v in wanted.items(): print(" ", k, "->", v)
 
